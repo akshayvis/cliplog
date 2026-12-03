@@ -54,14 +54,34 @@ struct ClipboardEntry: Codable, Identifiable {
 final class HistoryStore {
     static let limit = 50
     private let file: URL
+    private let cipher: HistoryCipher
     private(set) var entries: [ClipboardEntry] = []
     private(set) var loadError: Error?
 
-    init(file: URL) {
+    init(file: URL, cipher: HistoryCipher = HistoryCipher()) {
         self.file = file
+        self.cipher = cipher
+        load()
+    }
+
+    func retryLoad() {
+        if loadError != nil { load() }
+    }
+
+    private func load() {
+        loadError = nil
         do {
             let data = try Data(contentsOf: file)
-            entries = Array(try PropertyListDecoder().decode([ClipboardEntry].self, from: data).prefix(Self.limit))
+            let encrypted = data.starts(with: HistoryCipher.header)
+            let payload = encrypted ? try cipher.open(data) : data
+            let decoded = try PropertyListDecoder().decode([ClipboardEntry].self, from: payload)
+            let recent = Array(decoded.prefix(Self.limit))
+            if encrypted {
+                entries = recent
+            } else {
+                // Replace the old file atomically only after successful encryption.
+                try save(recent)
+            }
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             // A new history has no file until something is copied.
         } catch {
@@ -107,7 +127,8 @@ final class HistoryStore {
             )
             let encoder = PropertyListEncoder()
             encoder.outputFormat = .binary
-            try encoder.encode(updated).write(to: file, options: .atomic)
+            let encrypted = try cipher.seal(encoder.encode(updated))
+            try encrypted.write(to: file, options: .atomic)
         }
         entries = updated
     }
@@ -121,6 +142,7 @@ enum ClipboardPrivacy {
         generatedType,
         NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"),
         NSPasteboard.PasteboardType("org.nspasteboard.TransientType"),
+        NSPasteboard.PasteboardType("de.petermaurer.TransientPasteboardType"),
         NSPasteboard.PasteboardType("com.agilebits.onepassword"),
         NSPasteboard.PasteboardType("com.apple.Passwords")
     ]
@@ -166,7 +188,12 @@ final class ClipboardMonitor {
         previousAppID = appID
     }
 
-    func readChanges(appID: String?, excludedApps: [String: String]) -> [ClipboardText] {
+    func discardChanges(appID: String?) {
+        previousAppID = appID
+        lastChange = pasteboard.changeCount
+    }
+
+    func readChanges(appID: String?, excludedApps: [String: String], secureInput: Bool = false) -> [ClipboardText] {
         let priorAppID = previousAppID
         previousAppID = appID
         let change = pasteboard.changeCount
@@ -175,7 +202,7 @@ final class ClipboardMonitor {
 
         // The pasteboard doesn't always name its source. Across app switches,
         // discard a change if either app is excluded.
-        guard pasteboard.accessBehavior != .alwaysDeny,
+        guard !secureInput, pasteboard.accessBehavior != .alwaysDeny,
               !ClipboardPrivacy.excludes(priorAppID, additional: excludedApps),
               !ClipboardPrivacy.excludes(appID, additional: excludedApps),
               let items = pasteboard.pasteboardItems,

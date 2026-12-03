@@ -38,9 +38,11 @@ final class CliplogAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var loginError: Error?
     private var isShowingDialog = false
     private var excludedApps: [String: String] = [:]
+    private var capturePaused = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         excludedApps = defaults.dictionary(forKey: "ExcludedApps") as? [String: String] ?? [:]
+        capturePaused = defaults.bool(forKey: "CapturePaused")
         lastExternalApp = workspace.frontmostApplication
         storageError = store.loadError
 
@@ -83,6 +85,7 @@ final class CliplogAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             menu.addItem(unavailable)
         }
         menu.addItem(menuItem("Clear History…", action: #selector(clearHistory)))
+        menu.addItem(menuItem(capturePaused ? "Resume Capture" : "Pause Capture", action: #selector(toggleCapture)))
 
         let privacy = NSMenuItem(title: "Excluded Apps", action: nil, keyEquivalent: "")
         let privacyMenu = NSMenu()
@@ -128,7 +131,13 @@ final class CliplogAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func captureClipboard(appID: String?) {
-        let parts = monitor.readChanges(appID: appID, excludedApps: excludedApps)
+        if capturePaused {
+            monitor.discardChanges(appID: appID)
+            return
+        }
+        let parts = monitor.readChanges(
+            appID: appID, excludedApps: excludedApps, secureInput: IsSecureEventInputEnabled()
+        )
         if !parts.isEmpty {
             do {
                 try store.record(parts)
@@ -150,6 +159,10 @@ final class CliplogAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     @objc private func showHistory() {
         guard !isHistoryOpen, !isShowingDialog else { return }
+        if store.loadError != nil {
+            store.retryLoad()
+            storageError = store.loadError
+        }
         pollClipboard()
         pasteTarget = previousApplication()
         if panel == nil {
@@ -167,7 +180,10 @@ final class CliplogAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private var emptyMessage: String {
         if store.loadError != nil {
-            return "Clipboard history couldn’t be read. Use Clear History to start again."
+            return "Clipboard history couldn’t be unlocked. Check Keychain access and reopen history."
+        }
+        if capturePaused {
+            return "Capture is paused. Resume it from the menu bar."
         }
         if NSPasteboard.general.accessBehavior == .alwaysDeny {
             return "Allow clipboard access for cliplog in Privacy & Security."
@@ -264,6 +280,12 @@ final class CliplogAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             storageError = error
             NSAlert(error: error).runModal()
         }
+    }
+
+    @objc private func toggleCapture() {
+        monitor.discardChanges(appID: workspace.frontmostApplication?.bundleIdentifier)
+        capturePaused.toggle()
+        defaults.set(capturePaused, forKey: "CapturePaused")
     }
 
     @objc private func chooseExcludedApp() {
