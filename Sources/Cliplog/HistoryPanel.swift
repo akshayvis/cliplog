@@ -101,6 +101,16 @@ final class HistoryPanel: NSPanel, NSTableViewDataSource, NSTableViewDelegate, N
         onDismiss?()
     }
 
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        if modifiers == .command, event.charactersIgnoringModifiers?.lowercased() == "a",
+           let editor = searchField.currentEditor(), firstResponder === editor {
+            editor.selectAll(nil)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown {
             let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
