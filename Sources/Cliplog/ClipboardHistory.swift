@@ -6,6 +6,11 @@ struct ClipboardText: Codable, Equatable {
     let html: Data?
 
     @MainActor
+    var readableText: String? {
+        plain ?? rtf.flatMap { NSAttributedString(rtf: $0, documentAttributes: nil)?.string }
+    }
+
+    @MainActor
     init?(reading item: NSPasteboardItem) {
         guard !item.types.contains(.fileURL) else { return nil }
 
@@ -37,16 +42,18 @@ struct ClipboardEntry: Codable, Identifiable {
     init(parts: [ClipboardText]) {
         id = UUID()
         self.parts = parts
-        let first = parts.first
-        let text = first?.plain ?? first?.rtf.flatMap {
-            NSAttributedString(rtf: $0, documentAttributes: nil)?.string
-        }
+        let text = parts.first?.readableText
         preview = if let text, !text.isEmpty {
             String(text.prefix(240)).components(separatedBy: .whitespacesAndNewlines)
                 .filter { !$0.isEmpty }.joined(separator: " ")
         } else {
             "Formatted text"
         }
+    }
+
+    @MainActor
+    func matchesSearch(_ query: String) -> Bool {
+        parts.contains { $0.readableText?.localizedStandardContains(query) == true }
     }
 }
 

@@ -2,12 +2,15 @@ import AppKit
 import Carbon.HIToolbox
 
 @MainActor
-final class HistoryPanel: NSPanel, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate {
+final class HistoryPanel: NSPanel, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate, NSSearchFieldDelegate {
+    private let searchField = NSSearchField()
     private let table = NSTableView()
     private let scrollView = NSScrollView()
     private let message = NSTextField(wrappingLabelWithString: "")
     private let footer = NSTextField(labelWithString: "")
     private var entries: [ClipboardEntry] = []
+    private var visibleEntries: [ClipboardEntry] = []
+    private var query = ""
     private var emptyMessage = ""
     private var hint = ""
 
@@ -18,7 +21,7 @@ final class HistoryPanel: NSPanel, NSTableViewDataSource, NSTableViewDelegate, N
 
     init() {
         super.init(
-            contentRect: NSRect(x: 0, y: 0, width: 516, height: 346),
+            contentRect: NSRect(x: 0, y: 0, width: 516, height: 384),
             styleMask: [.titled, .fullSizeContentView, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -42,6 +45,8 @@ final class HistoryPanel: NSPanel, NSTableViewDataSource, NSTableViewDelegate, N
     override var canBecomeKey: Bool { true }
 
     func present(entries: [ClipboardEntry], emptyMessage: String) {
+        searchField.stringValue = ""
+        query = ""
         setEntries(entries, emptyMessage: emptyMessage, resetSelection: true)
         setHint("")
         let pointer = NSEvent.mouseLocation
@@ -50,23 +55,40 @@ final class HistoryPanel: NSPanel, NSTableViewDataSource, NSTableViewDelegate, N
             setFrameOrigin(NSPoint(x: area.midX - frame.width / 2, y: area.midY - frame.height / 2))
         }
         makeKeyAndOrderFront(nil)
-        makeFirstResponder(table)
+        makeFirstResponder(searchField)
     }
 
     func setEntries(_ entries: [ClipboardEntry], emptyMessage: String, resetSelection: Bool = false) {
-        let index = max(0, table.selectedRow)
-        let selectedID = selectedEntry?.id
         let entriesChanged = self.entries.map(\.id) != entries.map(\.id)
         self.entries = entries
         self.emptyMessage = emptyMessage
         if entriesChanged || resetSelection {
-            table.reloadData()
-            if !entries.isEmpty {
-                let row = resetSelection ? 0 : entries.firstIndex { $0.id == selectedID } ?? min(index, entries.count - 1)
-                select(row)
-            }
+            filterEntries(resetSelection: resetSelection)
         }
         updateMessages()
+    }
+
+    func controlTextDidChange(_ notification: Notification) {
+        searchChanged()
+    }
+
+    @objc private func searchChanged() {
+        let updated = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard updated != query else { return }
+        query = updated
+        filterEntries(resetSelection: true)
+        updateMessages()
+    }
+
+    private func filterEntries(resetSelection: Bool) {
+        let index = max(0, table.selectedRow)
+        let selectedID = selectedEntry?.id
+        visibleEntries = query.isEmpty ? entries : entries.filter { $0.matchesSearch(query) }
+        table.reloadData()
+        guard !visibleEntries.isEmpty else { return }
+        let row = resetSelection ? 0
+            : visibleEntries.firstIndex { $0.id == selectedID } ?? min(index, visibleEntries.count - 1)
+        select(row)
     }
 
     func setHint(_ text: String) {
@@ -80,20 +102,28 @@ final class HistoryPanel: NSPanel, NSTableViewDataSource, NSTableViewDelegate, N
     }
 
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .keyDown,
-           event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty {
-            switch Int(event.keyCode) {
+        if event.type == .keyDown {
+            let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            let key = Int(event.keyCode)
+            let isDelete = key == kVK_Delete || key == kVK_ForwardDelete
+            let editor = searchField.currentEditor() as? NSTextView
+            if isDelete, modifiers == .command || (modifiers.isEmpty && editor == nil) {
+                if let entry = selectedEntry { onDelete?(entry) }
+                return
+            }
+            guard modifiers.isEmpty, editor?.hasMarkedText() != true else {
+                super.sendEvent(event)
+                return
+            }
+            switch key {
             case kVK_UpArrow:
                 select(max(0, table.selectedRow - 1))
                 return
             case kVK_DownArrow:
-                select(min(entries.count - 1, table.selectedRow + 1))
+                select(min(visibleEntries.count - 1, table.selectedRow + 1))
                 return
             case kVK_Return, kVK_ANSI_KeypadEnter:
                 pasteSelection()
-                return
-            case kVK_Delete, kVK_ForwardDelete:
-                if let entry = selectedEntry { onDelete?(entry) }
                 return
             case kVK_Escape:
                 onDismiss?()
@@ -106,32 +136,32 @@ final class HistoryPanel: NSPanel, NSTableViewDataSource, NSTableViewDelegate, N
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int {
-        entries.count
+        visibleEntries.count
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let identifier = NSUserInterfaceItemIdentifier("HistoryRow")
         let cell = (tableView.makeView(withIdentifier: identifier, owner: self) as? HistoryRow) ?? HistoryRow()
         cell.identifier = identifier
-        cell.configure(entry: entries[row], target: self, deleteAction: #selector(deleteRow(_:)))
+        cell.configure(entry: visibleEntries[row], target: self, deleteAction: #selector(deleteRow(_:)))
         return cell
     }
 
     private var selectedEntry: ClipboardEntry? {
-        entries.indices.contains(table.selectedRow) ? entries[table.selectedRow] : nil
+        visibleEntries.indices.contains(table.selectedRow) ? visibleEntries[table.selectedRow] : nil
     }
 
     private func select(_ row: Int) {
-        guard entries.indices.contains(row) else { return }
+        guard visibleEntries.indices.contains(row) else { return }
         table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         table.scrollRowToVisible(row)
     }
 
     private func updateMessages() {
-        scrollView.isHidden = entries.isEmpty
-        message.isHidden = !entries.isEmpty
-        message.stringValue = emptyMessage
-        footer.stringValue = hint.isEmpty ? "↑↓ Select     ↵ Paste     ⌫ Delete     Esc Close" : hint
+        scrollView.isHidden = visibleEntries.isEmpty
+        message.isHidden = !visibleEntries.isEmpty
+        message.stringValue = entries.isEmpty ? emptyMessage : "No matching clips."
+        footer.stringValue = hint.isEmpty ? "↑↓ Select     ↵ Paste     ⌘⌫ Delete     Esc Close" : hint
     }
 
     @objc private func pasteSelection() {
@@ -144,7 +174,7 @@ final class HistoryPanel: NSPanel, NSTableViewDataSource, NSTableViewDelegate, N
 
     @objc private func deleteRow(_ sender: NSButton) {
         let row = table.row(for: sender)
-        if entries.indices.contains(row) { onDelete?(entries[row]) }
+        if visibleEntries.indices.contains(row) { onDelete?(visibleEntries[row]) }
     }
 
     private func buildContent() {
@@ -156,6 +186,12 @@ final class HistoryPanel: NSPanel, NSTableViewDataSource, NSTableViewDelegate, N
 
         let header = NSStackView(views: [title, NSView(), clear])
         header.alignment = .centerY
+        searchField.placeholderString = "Search clips"
+        searchField.setAccessibilityLabel("Search clips")
+        searchField.delegate = self
+        searchField.target = self
+        searchField.action = #selector(searchChanged)
+        searchField.sendsSearchStringImmediately = true
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("Text"))
         column.resizingMask = .autoresizingMask
         table.addTableColumn(column)
@@ -187,17 +223,21 @@ final class HistoryPanel: NSPanel, NSTableViewDataSource, NSTableViewDelegate, N
         let body = NSView()
         body.addSubview(scrollView)
         body.addSubview(message)
-        for view in [header, body, footer, scrollView, message] {
+        for view in [header, searchField, body, footer, scrollView, message] {
             view.translatesAutoresizingMaskIntoConstraints = false
         }
         contentView.addSubview(header)
+        contentView.addSubview(searchField)
         contentView.addSubview(body)
         contentView.addSubview(footer)
         NSLayoutConstraint.activate([
             header.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 15),
             header.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 17),
             header.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -17),
-            body.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 8),
+            searchField.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 9),
+            searchField.leadingAnchor.constraint(equalTo: header.leadingAnchor),
+            searchField.trailingAnchor.constraint(equalTo: header.trailingAnchor),
+            body.topAnchor.constraint(equalTo: searchField.bottomAnchor, constant: 8),
             body.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 7),
             body.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -7),
             body.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -8),
