@@ -4,6 +4,16 @@ import Carbon.HIToolbox
 @MainActor
 final class HistoryPanel: NSPanel, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate, NSSearchFieldDelegate {
     private let searchField = NSSearchField()
+    private let editMenu: NSMenu = {
+        let menu = NSMenu(title: "Edit")
+        menu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        menu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        menu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        menu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        menu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        menu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        return menu
+    }()
     private let table = NSTableView()
     private let scrollView = NSScrollView()
     private let message = NSTextField(wrappingLabelWithString: "")
@@ -102,10 +112,9 @@ final class HistoryPanel: NSPanel, NSTableViewDataSource, NSTableViewDelegate, N
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
-        if modifiers == .command, event.charactersIgnoringModifiers?.lowercased() == "a",
-           let editor = searchField.currentEditor(), firstResponder === editor {
-            editor.selectAll(nil)
+        // The nonactivating panel routes its Edit menu without taking over the menu bar.
+        if let editor = searchField.currentEditor(), firstResponder === editor,
+           editMenu.performKeyEquivalent(with: event) {
             return true
         }
         return super.performKeyEquivalent(with: event)
